@@ -5,16 +5,14 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import (
-    SouthpoolApiClientAuthenticationError,
-    SouthpoolApiClientError,
-)
+from .api import SouthpoolApiClientError, SouthpoolApiClientRefusedError
 from .const import (
     DEFAULT_UPDATE_INTERVAL,
+    FETCH_BACKOFF_BASE,
+    FETCH_BACKOFF_MAX,
     FIELD_BASELOAD_PRICE,
     FIELD_DELIVERY_DAY,
     FIELD_HOUR,
@@ -23,8 +21,12 @@ from .const import (
     FIELD_STATUS,
     FIELD_TRADED_VOLUME,
     FORECAST_HOURS,
+    INTERVAL_15MIN,
     INTERVAL_HOURLY,
     MINUTES_PER_QUARTER_HOUR,
+    REFUSED_BACKOFF_BASE,
+    REFUSED_BACKOFF_MAX,
+    RETRY_AFTER_MAX,
 )
 
 if TYPE_CHECKING:
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .api import SouthpoolApiClient
-    from .data import SouthpoolConfigEntry
+    from .data import FetchBackoff, SouthpoolConfigEntry
 
 
 class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
@@ -42,13 +44,14 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
 
     config_entry: SouthpoolConfigEntry
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         hass: HomeAssistant,
         logger: logging.Logger,
         name: str,
         *,
         api_client: SouthpoolApiClient,
+        backoff: FetchBackoff,
         update_interval_minutes: int = DEFAULT_UPDATE_INTERVAL,
     ) -> None:
         """Initialize the coordinator."""
@@ -56,6 +59,7 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         self._api_client = api_client
         self._cached_api_data: dict[str, Any] | None = None
         self._last_api_fetch: datetime | None = None
+        self._backoff = backoff
         self._unsub_update: Callable[[], None] | None = None
         self._update_interval_minutes = update_interval_minutes
 
@@ -109,6 +113,14 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         if self._should_refresh_api():
             await self._fetch_api_data()
 
+        # While requests are failing, keep serving the prices that were already
+        # downloaded for as long as they cover the current period.
+        if self._backoff.error is not None and not self._cache_covers_now():
+            raise UpdateFailed(
+                str(self._backoff.error),
+                retry_after=self._backoff_remaining(),
+            ) from self._backoff.error
+
         if self._cached_api_data is None:
             msg = "No API data available yet"
             raise UpdateFailed(msg)
@@ -122,23 +134,70 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         return result
 
     def _should_refresh_api(self) -> bool:
-        """Return True if the API cache is missing or older than 1 hour."""
+        """Return True if the cache is stale and no backoff is in effect."""
+        if self._backoff_remaining() > 0:
+            return False
         if self._cached_api_data is None or self._last_api_fetch is None:
             return True
         return datetime.now(UTC) - self._last_api_fetch >= timedelta(hours=1)
 
-    async def _fetch_api_data(self) -> dict[str, Any]:
+    def _backoff_remaining(self) -> float:
+        """Return the seconds left until the API may be called again."""
+        if self._backoff.next_allowed is None:
+            return 0.0
+        remaining = (self._backoff.next_allowed - datetime.now(UTC)).total_seconds()
+        return max(0.0, remaining)
+
+    def _cache_covers_now(self) -> bool:
+        """Return True if the cached data contains the current period."""
+        if self._cached_api_data is None:
+            return False
+        now_utc = datetime.now(UTC)
+        return any(
+            self._find_current_record(
+                self._cached_api_data[key]["records"], now_utc, interval_type
+            )
+            for key, interval_type in (
+                ("data_15min", INTERVAL_15MIN),
+                ("data_hourly", INTERVAL_HOURLY),
+            )
+        )
+
+    def _register_failure(self, exception: SouthpoolApiClientError) -> None:
+        """Record a failed fetch and decide when the API may be called again."""
+        base, maximum = FETCH_BACKOFF_BASE, FETCH_BACKOFF_MAX
+        requested = timedelta(0)
+        if isinstance(exception, SouthpoolApiClientRefusedError):
+            base, maximum = REFUSED_BACKOFF_BASE, REFUSED_BACKOFF_MAX
+            if exception.retry_after is not None:
+                requested = timedelta(
+                    seconds=min(exception.retry_after, RETRY_AFTER_MAX.total_seconds())
+                )
+
+        # Limit the exponent so a long outage cannot overflow the timedelta.
+        delay = max(
+            min(base * 2 ** min(self._backoff.failures, 10), maximum), requested
+        )
+        self._backoff.failures += 1
+        self._backoff.next_allowed = datetime.now(UTC) + delay
+        self._backoff.error = exception
+        self.logger.debug(
+            "Fetch failed (%s), pausing requests for %s", exception, delay
+        )
+
+    async def _fetch_api_data(self) -> None:
         """Fetch fresh data from the API and update the cache."""
         self.logger.debug("Fetching fresh data from Southpool API")
         try:
             data = await self._api_client.async_get_data()
-        except SouthpoolApiClientAuthenticationError as exception:
-            raise ConfigEntryAuthFailed(exception) from exception
         except SouthpoolApiClientError as exception:
-            raise UpdateFailed(exception) from exception
+            self._register_failure(exception)
+            return
+        self._backoff.failures = 0
+        self._backoff.next_allowed = None
+        self._backoff.error = None
         self._cached_api_data = data
         self._last_api_fetch = datetime.now(UTC)
-        return data
 
     @staticmethod
     def _period_length(interval_type: str) -> timedelta:
