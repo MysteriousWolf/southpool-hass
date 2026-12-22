@@ -1,121 +1,111 @@
-# Southpool Integration for Home Assistant
+# Southpool for Home Assistant
 
-A Home Assistant custom integration that provides real-time electricity market data from the Southpool energy exchange for Hungary, Serbia, and Slovenia.
+See what electricity costs on the exchange right now, and what it will cost in the coming hours. Covers Slovenia, Hungary and Serbia.
 
 ![BSP SouthPool logo](https://raw.githubusercontent.com/MysteriousWolf/southpool-hass/main/resources/logo.svg)
 
-[![HACS Custom][hacs_shield]][hacs]
-[![GitHub Release][releases-shield]][releases]
-[![GitHub Activity][commits-shield]][commits]
+<!-- ha-marketplace:exclude-start -->
+[![Installs][installs-badge]][analytics]
+[![Release][release-badge]][releases]
+[![License][license-badge]](LICENSE)
+<!-- ha-marketplace:exclude-end -->
 
-## Features
+You can use it to:
 
-- Real-time electricity prices in EUR/MWh
-- 48-hour price forecasts
-- Multiple regions: Hungary (HU), Serbia (RS), Slovenia (SI)
-- Both 15-minute and hourly data intervals
-- Trading volume monitoring
-- Configurable update interval (5 / 10 / 15 / 30 / 60 minutes)
-- DST correction with optional fixed UTC+1 mode
-- Manual time offset adjustment (±12 hours)
-- Enable or disable sensor groups (15-min / hourly) per entry
-- Central European Time (CET/UTC+1)
+- show today's prices on a dashboard
+- charge the car or heat water when electricity is cheap
+- get a message when the price goes above or below a limit
 
+It is free and needs no account.
+
+> [!NOTE]
+> These are day-ahead exchange prices. Your electricity bill also includes grid fees, taxes and your supplier's margin.
+
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
-### HACS (Recommended)
+You need Home Assistant 2026.3 or later.
 
-[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=MysteriousWolf&repository=southpool-hass)
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)][install]
 
-Or manually:
+1. Select the button above. It opens the Marketplace, or HACS if your Home Assistant is older than 2026.11.
+2. Download the integration.
+3. Restart Home Assistant if it asks you to.
 
-1. HACS → Integrations → ⋮ → Custom repositories
-2. Add: `https://github.com/MysteriousWolf/southpool-hass`
-3. Download "Southpool Energy Exchange Integration"
-4. Restart Home Assistant
-
-### Manual
-
-Copy `custom_components/southpool` to your HA `custom_components` directory and restart.
+To install it by hand, copy the `custom_components/southpool` folder into the `custom_components` folder of your Home Assistant configuration and restart.
+<!-- ha-marketplace:exclude-end -->
 
 ## Setup
 
-**Settings** → **Devices & Services** → **Add Integration** → Search "Southpool" → Select region
+[![Open your Home Assistant instance and start setting up Southpool.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=southpool)
+
+Or go to **Settings > Devices & services > Add integration** and search for **Southpool**.
+
+Choose your country and keep the other settings as they are. To follow more than one country, add the integration again.
 
 ## Sensors
 
-Each region provides both 15-minute and hourly sensors:
+There are two sets of sensors: one for each 15 minutes and one for each hour. The hourly ones have "Hourly" in their name.
 
-| Data Type | 15-minute Sensor | Hourly Sensor | Unit |
-|-----------|------------------|---------------|------|
-| Price | `southpool_{region}_price` | `southpool_{region}_hourly_price` | EUR/MWh |
-| Period | `southpool_{region}_quarter_hour` | `southpool_{region}_hourly_hour` | 1-96 / 1-24 |
-| Volume | `southpool_{region}_traded_volume` | `southpool_{region}_hourly_traded_volume` | MWh |
-| Timestamp | `southpool_{region}_timestamp` | `southpool_{region}_hourly_timestamp` | CET |
-| Baseload | `southpool_{region}_baseload_price` | `southpool_{region}_hourly_baseload_price` | EUR/MWh |
-| Status | `southpool_{region}_status` | `southpool_{region}_hourly_status` | - |
+| Sensor | What it shows |
+| --- | --- |
+| Price | The price right now, in EUR/MWh. Divide by 1000 to get EUR/kWh |
+| Baseload Price | The average price of the whole day, in EUR/MWh |
+| Traded Volume | How much electricity was traded for this period, in MWh |
+| Timestamp | When the current period started |
+| Quarter Hour or Hourly Hour | The number of the current period in the day, starting at 1 |
+| Status | Whether the exchange marks the price as final |
 
-*Replace `{region}` with: `hu`, `rs`, or `si`*
+### Upcoming prices
 
-## Configuration
+Every sensor has a `forecast_48h` attribute. It lists the values from now until the last published period. The first value is the current one. The start times are in the same attribute of the Timestamp sensor, in the same order.
 
-After adding an integration entry, you can reconfigure it via the gear icon:
+The exchange publishes prices one day at a time. Tomorrow's prices appear once it has published them, usually around the middle of the day.
 
-- **Update interval** — How often sensors refresh (5–60 minutes, default 15)
-- **Sensor intervals** — Enable or disable 15-minute and/or hourly sensor groups
-- **DST correction** — When enabled (default), timestamps respect Europe/Budapest
-  DST transitions (CET/CEST). When disabled, a fixed UTC+1 (CET) offset is used.
-- **Time offset** — Manual per-timestamp adjustment in hours (range: -12 to +12).
-  Applied after DST/timezone conversion.
+### Example: is electricity cheap now?
 
-To change the region, remove and re-add the integration entry.
+This template is true when the current price is among the cheapest quarter of the known upcoming prices. Replace the entity ID with your own.
 
-## Forecast Data
+```jinja
+{% set price = states('sensor.southpool_si_price') | float %}
+{% set upcoming = state_attr('sensor.southpool_si_price', 'forecast_48h') | sort %}
+{{ price <= upcoming[upcoming | length // 4] }}
+```
 
-All price sensors include 48-hour forecasts in their `forecast_48h` attribute:
-- 15-minute sensors: 192 periods (15min × 96)
-- Hourly sensors: 48 periods (1h × 48)
+## Settings
 
-## Updates
+To change these later, open the integration and select the gear icon.
 
-- **Sensors**: Every 5, 10, 15 (default), 30, or 60 minutes
-- **API Data**: Every hour
+| Setting | What it does |
+| --- | --- |
+| Update interval | How often the sensors move on to the current price. 15 minutes suits almost everyone |
+| Sensor intervals | Whether you want the 15-minute sensors, the hourly ones, or both |
+| DST correction | Follows summer and winter time. Leave it on unless the times are wrong for you |
+| Time offset | Shifts all times by a number of hours. Normally 0 |
 
-## Support
+To change the country, remove the integration and add it again.
 
-- [Issues](https://github.com/MysteriousWolf/southpool-hass/issues)
-- [Discussions](https://github.com/MysteriousWolf/southpool-hass/discussions)
+## Good to know
 
-## License
+- New prices are downloaded once an hour, no matter how often the sensors update.
+- If the price service is down, the sensors keep working with the prices already downloaded. The integration waits longer after each failed attempt, so it does not overload the service.
+- On the day the clocks go back, the extra hour is not shown correctly.
 
-MIT License - See [LICENSE](LICENSE) file.
+## Help
 
-## Data provider and terms
+Found a problem or have an idea? [Open an issue](https://github.com/MysteriousWolf/southpool-hass/issues).
 
-The data displayed by this integration is sourced from the public APIs of:
+## Data and terms
 
-- **BSP Energy Exchange LLC** (Slovenia) — Dunajska 156, 1000 Ljubljana, Slovenija
-- **SEEPEX** (Serbia)
-- **HUPX Hungarian Power Exchange Limited by Shares** (Hungary)
+The prices come from [HUPX Labs](https://labs.hupx.hu), which publishes them for three exchanges: BSP Energy Exchange (Slovenia), HUPX (Hungary) and SEEPEX (Serbia). The [HUPX terms of use](https://labs.hupx.hu/about_us/website_terms) apply. They allow personal, non-commercial use only.
 
-The brand assets shown in this repository are the property of their respective
-rights holders and are used solely to identify the data source. See
-[`resources/README.md`](resources/README.md) for full attribution and disclaimers.
+This is an unofficial project. It is not affiliated with or endorsed by any of these companies. The logos belong to their owners, see [`resources/README.md`](resources/README.md).
 
-The full Terms of Use of the source website (`labs.hupx.hu`) are published by
-HUPX at <https://labs.hupx.hu/about_us/website_terms>. Use of the integration
-is subject to those terms; in particular, the website and its data are
-provided for personal and non-commercial use only.
+The code is available under the [MIT license](LICENSE).
 
-This project is an independent, unofficial integration and is **not**
-affiliated with, endorsed by, or sponsored by BSP Energy Exchange LLC,
-SEEPEX, or HUPX.
-
----
-
-[hacs]: https://hacs.xyz
-[hacs_shield]: https://img.shields.io/badge/HACS-Custom-blue.svg
-[releases-shield]: https://img.shields.io/github/release/MysteriousWolf/southpool-hass.svg
+[analytics]: https://analytics.home-assistant.io/custom_integrations.json
+[install]: https://my.home-assistant.io/redirect/hacs_repository/?owner=MysteriousWolf&repository=southpool-hass&category=integration
+[installs-badge]: https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fanalytics.home-assistant.io%2Fcustom_integrations.json&query=%24.southpool.total&label=known%20installs&color=41BDF5&logo=homeassistant&logoColor=white
+[license-badge]: https://img.shields.io/github/license/MysteriousWolf/southpool-hass
+[release-badge]: https://img.shields.io/github/v/release/MysteriousWolf/southpool-hass
 [releases]: https://github.com/MysteriousWolf/southpool-hass/releases
-[commits-shield]: https://img.shields.io/github/commit-activity/y/MysteriousWolf/southpool-hass.svg
-[commits]: https://github.com/MysteriousWolf/southpool-hass/commits/main
