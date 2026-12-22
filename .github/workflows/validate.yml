@@ -24,11 +24,11 @@ jobs:
       - name: Run hassfest validation
         uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235 # master
 
-  hacs: # https://github.com/hacs/action
-    name: HACS validation
+  hacs: # https://contributors.home-assistant.io/marketplace/reference/validation/
+    name: Marketplace validation
     runs-on: ubuntu-latest
     steps:
-      - name: Run HACS validation
-        uses: hacs/action@d556e736723344f83838d08488c983a15381059a # 22.5.0
+      - name: Run Marketplace validation
+        uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa # main
         with:
           category: integration

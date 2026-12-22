@@ -1,12 +1,14 @@
 {
   "domain": "southpool",
   "name": "Southpool Integration",
+  "categories": ["energy.energy_prices"],
   "codeowners": ["@MysteriousWolf"],
   "config_flow": true,
+  "connectivity": ["cloud"],
   "documentation": "https://github.com/MysteriousWolf/southpool-hass",
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/MysteriousWolf/southpool-hass/issues",
   "requirements": [],
-  "version": "0.2.0"
+  "version": "26.3"
 }
