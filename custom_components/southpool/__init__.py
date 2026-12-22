@@ -25,7 +25,7 @@ from .const import (
     LOGGER,
 )
 from .coordinator import SouthpoolDataUpdateCoordinator
-from .data import SouthpoolData
+from .data import DATA_FETCH_STATE, FetchState, SouthpoolData
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -72,6 +72,9 @@ async def async_setup_entry(
         logger=LOGGER,
         name=DOMAIN,
         api_client=api_client,
+        fetch_state=hass.data.setdefault(DATA_FETCH_STATE, {}).setdefault(
+            entry.entry_id, FetchState()
+        ),
         update_interval_minutes=update_interval,
     )
     entry.runtime_data = SouthpoolData(
@@ -93,6 +96,14 @@ async def async_unload_entry(
     """Handle removal of an entry."""
     await entry.runtime_data.coordinator.async_shutdown()
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_entry(
+    hass: HomeAssistant,
+    entry: SouthpoolConfigEntry,
+) -> None:
+    """Forget the fetch state of a removed entry."""
+    hass.data.get(DATA_FETCH_STATE, {}).pop(entry.entry_id, None)
 
 
 async def async_reload_entry(

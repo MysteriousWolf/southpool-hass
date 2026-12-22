@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import csv
-import io
+import json
 import logging
 import socket
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
-import async_timeout
 
 from .const import (
     API_ENDPOINT_15MIN,
@@ -27,6 +27,7 @@ from .const import (
     INTERVAL_HOURLY,
     LOGGER,
     MINUTES_PER_QUARTER_HOUR,
+    RETRY_AFTER_MAX,
     SOURCE_TZ,
 )
 
@@ -34,8 +35,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Hard limits to protect against runaway responses
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MB
+_READ_CHUNK_BYTES = 64 * 1024  # 64 KB
 _CONNECT_TIMEOUT = 10  # seconds - fail fast if server unreachable
-_READ_TIMEOUT = 30  # seconds - allow time for CSV download
+_READ_TIMEOUT = 30  # seconds - allow time for the data download
 
 # Retry configuration for transient errors
 _MAX_RETRIES = 3
@@ -45,6 +47,11 @@ _RETRY_BACKOFF_BASE = 2  # seconds; exponential backoff: 2, 4, 8 ...
 class SouthpoolApiClientError(Exception):
     """Exception to indicate a general API error."""
 
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        """Initialize with the server-requested delay in seconds, if any."""
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class SouthpoolApiClientCommunicationError(
     SouthpoolApiClientError,
@@ -52,18 +59,41 @@ class SouthpoolApiClientCommunicationError(
     """Exception to indicate a communication error."""
 
 
-class SouthpoolApiClientAuthenticationError(
+class SouthpoolApiClientRefusedError(
     SouthpoolApiClientError,
 ):
-    """Exception to indicate an authentication error."""
+    """Exception to indicate that the server refused the request (HTTP 4xx)."""
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse a Retry-After header (seconds or HTTP date) into capped seconds."""
+    if not value:
+        return None
+    maximum = RETRY_AFTER_MAX.total_seconds()
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        # float() turns an absurdly long number into infinity instead of raising.
+        return min(float(value), maximum)
+    try:
+        when = parsedate_to_datetime(value)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return min(max(0.0, (when - datetime.now(UTC)).total_seconds()), maximum)
 
 
 def _verify_response_or_raise(response: aiohttp.ClientResponse) -> None:
     """Verify that the response is valid."""
-    if response.status in (401, 403):
-        msg = "Invalid credentials"
-        raise SouthpoolApiClientAuthenticationError(msg)
-    response.raise_for_status()
+    if response.status < HTTPStatus.BAD_REQUEST:
+        return
+    response.release()
+    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+    if response.status < HTTPStatus.INTERNAL_SERVER_ERROR:
+        msg = f"API refused the request (HTTP {response.status})"
+        raise SouthpoolApiClientRefusedError(msg, retry_after=retry_after)
+    msg = f"API server error (HTTP {response.status})"
+    raise SouthpoolApiClientCommunicationError(msg, retry_after=retry_after)
 
 
 def _compute_period_start_utc(
@@ -75,10 +105,10 @@ def _compute_period_start_utc(
     time_offset_hours: int = 0,
 ) -> datetime | None:
     """
-    Convert a (Delivery day, Hour|Quarter hour) pair to a UTC datetime.
+    Convert a (DeliveryDay, ProductH|ProductQH) pair to a UTC datetime.
 
-    HUPX expresses "Delivery day" as a calendar date and "Hour" / "Quarter
-    hour" as 1-based indices into that calendar date in Europe/Budapest local
+    HUPX expresses "DeliveryDay" as a calendar date and "ProductH" /
+    "ProductQH" as 1-based indices into that calendar date in Europe/Budapest local
     time (CET in winter, CEST in summer). Hour 1 covers the period
     [00:00, 01:00) of the delivery day in local time, Hour 24 covers
     [23:00, 24:00), Quarter hour 1 covers [00:00, 00:15) and Quarter hour 96
@@ -135,6 +165,11 @@ class SouthpoolApiClient:
         self._base_url_15min = API_ENDPOINT_15MIN
         self._base_url_hourly = API_ENDPOINT_HOURLY
 
+    @property
+    def time_settings(self) -> tuple[bool, int]:
+        """Return the settings that the parsed record timestamps depend on."""
+        return self._dst_correction, self._time_offset_hours
+
     async def async_get_data(self) -> dict[str, Any]:
         """Get 48 hours of trading data for the configured region (today + tomorrow)."""
         # Use the source timezone for date calculations since API delivery
@@ -178,10 +213,10 @@ class SouthpoolApiClient:
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
                 return await self._do_request(url, interval_type=interval_type)
-            except SouthpoolApiClientAuthenticationError:
-                # Auth errors should not be retried
-                raise
             except SouthpoolApiClientCommunicationError as exc:
+                if exc.retry_after is not None:
+                    # The server asked for a pause, so leave it to the caller.
+                    raise
                 last_exc = exc
                 if attempt < _MAX_RETRIES:
                     wait = _RETRY_BACKOFF_BASE**attempt
@@ -193,8 +228,6 @@ class SouthpoolApiClient:
                         wait,
                     )
                     await asyncio.sleep(wait)
-            except SouthpoolApiClientError:
-                raise
 
         # All retries exhausted
         raise last_exc  # type: ignore[misc]
@@ -208,7 +241,7 @@ class SouthpoolApiClient:
         """Execute a single HTTP request with size and timeout guards."""
         try:
             # Phase 1: connect (short timeout)
-            async with async_timeout.timeout(_CONNECT_TIMEOUT):
+            async with asyncio.timeout(_CONNECT_TIMEOUT):
                 response = await self._session.request(
                     method="get",
                     url=url,
@@ -216,17 +249,18 @@ class SouthpoolApiClient:
                 _verify_response_or_raise(response)
 
             # Phase 2: read body (longer timeout, with size guard)
-            async with async_timeout.timeout(_READ_TIMEOUT):
-                raw = await response.content.read(_MAX_RESPONSE_BYTES + 1)
-                if len(raw) > _MAX_RESPONSE_BYTES:
-                    msg = (
-                        f"Response exceeds {_MAX_RESPONSE_BYTES} byte limit "
-                        f"({len(raw)} bytes received)"
-                    )
-                    raise SouthpoolApiClientError(msg)  # noqa: TRY301
-                csv_content = raw.decode("utf-8", errors="replace")
+            async with asyncio.timeout(_READ_TIMEOUT):
+                # A single read() may return only part of the body, so
+                # accumulate chunks until EOF.
+                raw = bytearray()
+                async for chunk in response.content.iter_chunked(_READ_CHUNK_BYTES):
+                    raw += chunk
+                    if len(raw) > _MAX_RESPONSE_BYTES:
+                        response.close()
+                        msg = f"Response exceeds {_MAX_RESPONSE_BYTES} byte limit"
+                        raise SouthpoolApiClientError(msg)  # noqa: TRY301
 
-            return self._parse_csv_data(csv_content, interval_type)
+            return self._parse_json_data(bytes(raw), interval_type)
 
         except TimeoutError as exception:
             msg = f"Timeout error fetching information - {exception}"
@@ -240,51 +274,61 @@ class SouthpoolApiClient:
             msg = f"Unexpected error fetching information - {exception}"
             raise SouthpoolApiClientError(msg) from exception
 
-    def _parse_csv_data(self, csv_content: str, interval_type: str) -> dict[str, Any]:
+    def _parse_json_data(self, content: bytes, interval_type: str) -> dict[str, Any]:
         """
-        Parse CSV content and pre-compute UTC timestamps for each record.
+        Parse JSON content and pre-compute UTC timestamps for each record.
 
-        Each returned record has the original CSV fields plus:
+        Each returned record has the original API fields plus:
         - ``period_start``: aware UTC ``datetime`` for the start of the
           trading period, or ``None`` if it could not be parsed.
         - ``period_start_iso``: ISO 8601 representation of ``period_start``
           (empty string if unavailable).
         """
         try:
-            csv_reader = csv.DictReader(io.StringIO(csv_content))
-            interval_key = (
-                FIELD_HOUR if interval_type == INTERVAL_HOURLY else FIELD_QUARTER_HOUR
-            )
-            records: list[dict[str, Any]] = []
-            for row_num, row in enumerate(csv_reader, start=1):
-                delivery_day = row.get(FIELD_DELIVERY_DAY, "")
-                interval_value = row.get(interval_key, "")
-                if not delivery_day or not interval_value:
-                    LOGGER.debug(
-                        "Skipping %s CSV row %d: missing Delivery day or %s",
-                        interval_type,
-                        row_num,
-                        interval_key,
-                    )
-                    continue
-                period_start = _compute_period_start_utc(
-                    delivery_day,
-                    interval_value,
-                    interval_type,
-                    dst_correction=self._dst_correction,
-                    time_offset_hours=self._time_offset_hours,
-                )
-                row["period_start"] = period_start
-                row["period_start_iso"] = (
-                    period_start.isoformat() if period_start else ""
-                )
-                records.append(row)
-
-            return {
-                "data_count": len(records),
-                "records": records,
-            }
-
-        except csv.Error as exception:
-            msg = f"Error parsing CSV data: {exception}"
+            payload = json.loads(content)
+        except ValueError as exception:
+            msg = f"Error parsing JSON data: {exception}"
             raise SouthpoolApiClientError(msg) from exception
+
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            msg = "Unexpected API response: missing 'data' list"
+            raise SouthpoolApiClientError(msg)
+
+        interval_key = (
+            FIELD_HOUR if interval_type == INTERVAL_HOURLY else FIELD_QUARTER_HOUR
+        )
+        records: list[dict[str, Any]] = []
+        for row_num, row in enumerate(rows, start=1):
+            delivery_day = row.get(FIELD_DELIVERY_DAY)
+            interval_value = row.get(interval_key)
+            if not delivery_day or not interval_value:
+                LOGGER.debug(
+                    "Skipping %s row %d: missing %s or %s",
+                    interval_type,
+                    row_num,
+                    FIELD_DELIVERY_DAY,
+                    interval_key,
+                )
+                continue
+            period_start = _compute_period_start_utc(
+                delivery_day,
+                interval_value,
+                interval_type,
+                dst_correction=self._dst_correction,
+                time_offset_hours=self._time_offset_hours,
+            )
+            records.append(
+                {
+                    **row,
+                    "period_start": period_start,
+                    "period_start_iso": (
+                        period_start.isoformat() if period_start else ""
+                    ),
+                }
+            )
+
+        return {
+            "data_count": len(records),
+            "records": records,
+        }

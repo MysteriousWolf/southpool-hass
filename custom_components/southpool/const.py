@@ -32,7 +32,7 @@ VALID_INTERVALS = [
 ]
 
 # Timezone handling
-# The HUPX/Southpool API "Delivery day" / "Hour" columns follow
+# The HUPX/Southpool API "DeliveryDay" / "ProductH" fields follow
 # Europe/Budapest local time (CET in winter, CEST in summer). Every record
 # is converted to a UTC start datetime at fetch time (see api.py) and all
 # internal lookups operate in UTC.
@@ -60,20 +60,32 @@ REGIONS = [
 MINUTES_PER_QUARTER_HOUR = 15
 FORECAST_HOURS = 48
 
-# CSV field names returned by the HUPX API
-FIELD_DELIVERY_DAY = "Delivery day"
+# JSON field names returned by the HUPX API
+FIELD_DELIVERY_DAY = "DeliveryDay"
 FIELD_PRICE = "Price"
-FIELD_TRADED_VOLUME = "Traded volume"
-FIELD_BASELOAD_PRICE = "Baseload price"
+FIELD_TRADED_VOLUME = "Volume"
+FIELD_BASELOAD_PRICE = "BaseloadPrice"
 FIELD_STATUS = "Status"
-FIELD_HOUR = "Hour"
-FIELD_QUARTER_HOUR = "Quarter hour"
+FIELD_HOUR = "ProductH"
+FIELD_QUARTER_HOUR = "ProductQH"
+
+# Pause between API requests after a failure. Transient errors start at the
+# base delay and double up to the maximum. When the server refuses a request
+# (HTTP 4xx), asking again soon is pointless, so the pauses are much longer.
+FETCH_BACKOFF_BASE = timedelta(minutes=5)
+FETCH_BACKOFF_MAX = timedelta(hours=1)
+REFUSED_BACKOFF_BASE = timedelta(hours=1)
+REFUSED_BACKOFF_MAX = timedelta(hours=6)
+# Upper bound for a server-provided Retry-After value
+RETRY_AFTER_MAX = timedelta(hours=24)
 
 # Time offset limits
 TIME_OFFSET_MIN = -12
 TIME_OFFSET_MAX = 12
 
 # API endpoint constants
-API_BASE_URL = "https://labs.hupx.hu/csv/v1"
-API_ENDPOINT_15MIN = f"{API_BASE_URL}/dam_aggregated_trading_data_15min/csv"
-API_ENDPOINT_HOURLY = f"{API_BASE_URL}/dam_aggregated_trading_data/csv"
+# The CSV download endpoints (/csv/v1/...) require a signed-in session, the JSON
+# data endpoints serve the same datasets anonymously.
+API_BASE_URL = "https://labs.hupx.hu/data/v1"
+API_ENDPOINT_15MIN = f"{API_BASE_URL}/dam_aggregated_trading_data_15min"
+API_ENDPOINT_HOURLY = f"{API_BASE_URL}/dam_aggregated_trading_data"
