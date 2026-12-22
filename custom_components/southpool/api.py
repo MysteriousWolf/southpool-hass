@@ -27,6 +27,7 @@ from .const import (
     INTERVAL_HOURLY,
     LOGGER,
     MINUTES_PER_QUARTER_HOUR,
+    RETRY_AFTER_MAX,
     SOURCE_TZ,
 )
 
@@ -46,6 +47,11 @@ _RETRY_BACKOFF_BASE = 2  # seconds; exponential backoff: 2, 4, 8 ...
 class SouthpoolApiClientError(Exception):
     """Exception to indicate a general API error."""
 
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        """Initialize with the server-requested delay in seconds, if any."""
+        super().__init__(message)
+        self.retry_after = retry_after
+
 
 class SouthpoolApiClientCommunicationError(
     SouthpoolApiClientError,
@@ -58,39 +64,36 @@ class SouthpoolApiClientRefusedError(
 ):
     """Exception to indicate that the server refused the request (HTTP 4xx)."""
 
-    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
-        """Initialize with the server-requested delay in seconds, if any."""
-        super().__init__(message)
-        self.retry_after = retry_after
-
 
 def _parse_retry_after(value: str | None) -> float | None:
-    """Parse a Retry-After header (seconds or HTTP date) into seconds."""
+    """Parse a Retry-After header (seconds or HTTP date) into capped seconds."""
     if not value:
         return None
-    try:
-        return max(0.0, float(int(value)))
-    except ValueError:
-        pass
+    maximum = RETRY_AFTER_MAX.total_seconds()
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        # float() turns an absurdly long number into infinity instead of raising.
+        return min(float(value), maximum)
     try:
         when = parsedate_to_datetime(value)
     except ValueError:
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
-    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+    return min(max(0.0, (when - datetime.now(UTC)).total_seconds()), maximum)
 
 
 def _verify_response_or_raise(response: aiohttp.ClientResponse) -> None:
     """Verify that the response is valid."""
-    if HTTPStatus.BAD_REQUEST <= response.status < HTTPStatus.INTERNAL_SERVER_ERROR:
-        response.release()
+    if response.status < HTTPStatus.BAD_REQUEST:
+        return
+    response.release()
+    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+    if response.status < HTTPStatus.INTERNAL_SERVER_ERROR:
         msg = f"API refused the request (HTTP {response.status})"
-        raise SouthpoolApiClientRefusedError(
-            msg,
-            retry_after=_parse_retry_after(response.headers.get("Retry-After")),
-        )
-    response.raise_for_status()
+        raise SouthpoolApiClientRefusedError(msg, retry_after=retry_after)
+    msg = f"API server error (HTTP {response.status})"
+    raise SouthpoolApiClientCommunicationError(msg, retry_after=retry_after)
 
 
 def _compute_period_start_utc(
@@ -162,6 +165,11 @@ class SouthpoolApiClient:
         self._base_url_15min = API_ENDPOINT_15MIN
         self._base_url_hourly = API_ENDPOINT_HOURLY
 
+    @property
+    def time_settings(self) -> tuple[bool, int]:
+        """Return the settings that the parsed record timestamps depend on."""
+        return self._dst_correction, self._time_offset_hours
+
     async def async_get_data(self) -> dict[str, Any]:
         """Get 48 hours of trading data for the configured region (today + tomorrow)."""
         # Use the source timezone for date calculations since API delivery
@@ -206,6 +214,9 @@ class SouthpoolApiClient:
             try:
                 return await self._do_request(url, interval_type=interval_type)
             except SouthpoolApiClientCommunicationError as exc:
+                if exc.retry_after is not None:
+                    # The server asked for a pause, so leave it to the caller.
+                    raise
                 last_exc = exc
                 if attempt < _MAX_RETRIES:
                     wait = _RETRY_BACKOFF_BASE**attempt

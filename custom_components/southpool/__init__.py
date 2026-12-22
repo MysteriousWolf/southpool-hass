@@ -25,7 +25,7 @@ from .const import (
     LOGGER,
 )
 from .coordinator import SouthpoolDataUpdateCoordinator
-from .data import DATA_BACKOFF, FetchBackoff, SouthpoolData
+from .data import DATA_FETCH_STATE, FetchState, SouthpoolData
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -72,8 +72,8 @@ async def async_setup_entry(
         logger=LOGGER,
         name=DOMAIN,
         api_client=api_client,
-        backoff=hass.data.setdefault(DATA_BACKOFF, {}).setdefault(
-            entry.entry_id, FetchBackoff()
+        fetch_state=hass.data.setdefault(DATA_FETCH_STATE, {}).setdefault(
+            entry.entry_id, FetchState()
         ),
         update_interval_minutes=update_interval,
     )
@@ -102,8 +102,8 @@ async def async_remove_entry(
     hass: HomeAssistant,
     entry: SouthpoolConfigEntry,
 ) -> None:
-    """Forget the request pacing state of a removed entry."""
-    hass.data.get(DATA_BACKOFF, {}).pop(entry.entry_id, None)
+    """Forget the fetch state of a removed entry."""
+    hass.data.get(DATA_FETCH_STATE, {}).pop(entry.entry_id, None)
 
 
 async def async_reload_entry(

@@ -26,7 +26,6 @@ from .const import (
     MINUTES_PER_QUARTER_HOUR,
     REFUSED_BACKOFF_BASE,
     REFUSED_BACKOFF_MAX,
-    RETRY_AFTER_MAX,
 )
 
 if TYPE_CHECKING:
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .api import SouthpoolApiClient
-    from .data import FetchBackoff, SouthpoolConfigEntry
+    from .data import FetchState, SouthpoolConfigEntry
 
 
 class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
@@ -51,15 +50,17 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         name: str,
         *,
         api_client: SouthpoolApiClient,
-        backoff: FetchBackoff,
+        fetch_state: FetchState,
         update_interval_minutes: int = DEFAULT_UPDATE_INTERVAL,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(hass, logger, name=name)
         self._api_client = api_client
-        self._cached_api_data: dict[str, Any] | None = None
-        self._last_api_fetch: datetime | None = None
-        self._backoff = backoff
+        self._state = fetch_state
+        if fetch_state.time_settings != api_client.time_settings:
+            # The cached timestamps were computed with other settings.
+            fetch_state.data = None
+            fetch_state.last_fetch = None
         self._unsub_update: Callable[[], None] | None = None
         self._update_interval_minutes = update_interval_minutes
 
@@ -115,17 +116,21 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
 
         # While requests are failing, keep serving the prices that were already
         # downloaded for as long as they cover the current period.
-        if self._backoff.error is not None and not self._cache_covers_now():
+        failing = self._state.error is not None
+        if failing and not self._cache_covers_now():
             raise UpdateFailed(
-                str(self._backoff.error),
+                str(self._state.error),
                 retry_after=self._backoff_remaining(),
-            ) from self._backoff.error
+            ) from self._state.error
 
-        if self._cached_api_data is None:
+        if self._state.data is None:
             msg = "No API data available yet"
             raise UpdateFailed(msg)
 
-        result = self._update_current_values(self._cached_api_data)
+        # Never present an expired price as current during an outage.
+        result = self._update_current_values(
+            self._state.data, allow_fallback=not failing
+        )
         self.logger.debug(
             "Current quarter hour: %s, hour: %s",
             result.get("current_values_15min", {}).get("quarter_hour", "Unknown"),
@@ -137,25 +142,25 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         """Return True if the cache is stale and no backoff is in effect."""
         if self._backoff_remaining() > 0:
             return False
-        if self._cached_api_data is None or self._last_api_fetch is None:
+        if self._state.data is None or self._state.last_fetch is None:
             return True
-        return datetime.now(UTC) - self._last_api_fetch >= timedelta(hours=1)
+        return datetime.now(UTC) - self._state.last_fetch >= timedelta(hours=1)
 
     def _backoff_remaining(self) -> float:
         """Return the seconds left until the API may be called again."""
-        if self._backoff.next_allowed is None:
+        if self._state.next_allowed is None:
             return 0.0
-        remaining = (self._backoff.next_allowed - datetime.now(UTC)).total_seconds()
+        remaining = (self._state.next_allowed - datetime.now(UTC)).total_seconds()
         return max(0.0, remaining)
 
     def _cache_covers_now(self) -> bool:
-        """Return True if the cached data contains the current period."""
-        if self._cached_api_data is None:
+        """Return True if the cache covers the current period of any interval."""
+        if self._state.data is None:
             return False
         now_utc = datetime.now(UTC)
         return any(
             self._find_current_record(
-                self._cached_api_data[key]["records"], now_utc, interval_type
+                self._state.data[key]["records"], now_utc, interval_type
             )
             for key, interval_type in (
                 ("data_15min", INTERVAL_15MIN),
@@ -166,21 +171,15 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
     def _register_failure(self, exception: SouthpoolApiClientError) -> None:
         """Record a failed fetch and decide when the API may be called again."""
         base, maximum = FETCH_BACKOFF_BASE, FETCH_BACKOFF_MAX
-        requested = timedelta(0)
         if isinstance(exception, SouthpoolApiClientRefusedError):
             base, maximum = REFUSED_BACKOFF_BASE, REFUSED_BACKOFF_MAX
-            if exception.retry_after is not None:
-                requested = timedelta(
-                    seconds=min(exception.retry_after, RETRY_AFTER_MAX.total_seconds())
-                )
+        requested = timedelta(seconds=exception.retry_after or 0)
 
         # Limit the exponent so a long outage cannot overflow the timedelta.
-        delay = max(
-            min(base * 2 ** min(self._backoff.failures, 10), maximum), requested
-        )
-        self._backoff.failures += 1
-        self._backoff.next_allowed = datetime.now(UTC) + delay
-        self._backoff.error = exception
+        delay = max(min(base * 2 ** min(self._state.failures, 10), maximum), requested)
+        self._state.failures += 1
+        self._state.next_allowed = datetime.now(UTC) + delay
+        self._state.error = exception
         self.logger.debug(
             "Fetch failed (%s), pausing requests for %s", exception, delay
         )
@@ -193,11 +192,12 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         except SouthpoolApiClientError as exception:
             self._register_failure(exception)
             return
-        self._backoff.failures = 0
-        self._backoff.next_allowed = None
-        self._backoff.error = None
-        self._cached_api_data = data
-        self._last_api_fetch = datetime.now(UTC)
+        self._state.failures = 0
+        self._state.next_allowed = None
+        self._state.error = None
+        self._state.data = data
+        self._state.last_fetch = datetime.now(UTC)
+        self._state.time_settings = self._api_client.time_settings
 
     @staticmethod
     def _period_length(interval_type: str) -> timedelta:
@@ -313,6 +313,8 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         records: list[dict[str, Any]],
         now_utc: datetime,
         interval_type: str,
+        *,
+        allow_fallback: bool,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not records:
             return {}, {}
@@ -324,7 +326,7 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         )
 
         current_record = self._find_current_record(sorted_rows, now_utc, interval_type)
-        if current_record is None:
+        if current_record is None and allow_fallback:
             current_record = self._get_fallback_record(
                 sorted_rows,
                 now_utc,
@@ -338,7 +340,9 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
         forecast = self._build_forecast_data(sorted_rows, current_record, interval_type)
         return current_values, forecast
 
-    def _update_current_values(self, api_data: dict[str, Any]) -> dict[str, Any]:
+    def _update_current_values(
+        self, api_data: dict[str, Any], *, allow_fallback: bool
+    ) -> dict[str, Any]:
         if not api_data:
             return api_data
 
@@ -351,11 +355,13 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
             data_15min.get("records", []),
             now_utc,
             "15min",
+            allow_fallback=allow_fallback,
         )
         current_values_hourly, forecast_48h_hourly = self._process_interval(
             data_hourly.get("records", []),
             now_utc,
             "hourly",
+            allow_fallback=allow_fallback,
         )
 
         return {
@@ -365,7 +371,7 @@ class SouthpoolDataUpdateCoordinator(DataUpdateCoordinator):
             "forecast_48h_15min": forecast_48h_15min,
             "forecast_48h_hourly": forecast_48h_hourly,
             "last_update": now_utc.isoformat(),
-            "last_api_fetch": self._last_api_fetch.isoformat()
-            if self._last_api_fetch
+            "last_api_fetch": self._state.last_fetch.isoformat()
+            if self._state.last_fetch
             else None,
         }
